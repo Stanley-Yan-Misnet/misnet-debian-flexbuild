@@ -35,5 +35,10 @@ uboot u-boot:
 	unset PKG_CONFIG_SYSROOT_DIR
 	$(call fbprint_n,"config = $(uboot_cfg)")
 	$(MAKE) -C $(BSPDIR)/uboot O="$$opdir" $(uboot_cfg) $(LOG_MUTE)
+	if [ "$(CONFIG_SOC_MISNET_IMX93_ES001_REVA)" = "y" ] && [ "$(CONFIG_MISNET_DEV)" = "y" ]; then
+		$(BSPDIR)/uboot/scripts/kconfig/merge_config.sh -m -O "$$opdir" "$$opdir/.config" "$(FBDIR)/configs/uboot/misnet-dev.config"
+		$(MAKE) -C $(BSPDIR)/uboot O="$$opdir" olddefconfig $(LOG_MUTE)
+		grep -qx '# CONFIG_USB_TCPC is not set' "$$opdir/.config"
+	fi
 	$(MAKE) -C $(BSPDIR)/uboot O="$$opdir" $(LOG_MUTE)
 	$(call fbprint_d,"u-boot for $(MACHINE) in $(FBOUTDIR)/bsp/u-boot/$(MACHINE)")

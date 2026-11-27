@@ -1,0 +1,33 @@
+Subject: [PATCH] arm64: dts: imx93-misnet-dev: use USB host mode
+
+The ES001 RevA development board has no Type-C port controllers. Set
+both ChipIdea controllers to fixed host mode and remove the inherited
+USB role switch graph. Remove the two PTN5110 nodes, including their
+connectors and Power Delivery settings.
+
+---
+diff --git a/arch/arm64/boot/dts/freescale/imx93-11x11-misnet-es001-reva-dev.dts b/arch/arm64/boot/dts/freescale/imx93-11x11-misnet-es001-reva-dev.dts
+--- a/arch/arm64/boot/dts/freescale/imx93-11x11-misnet-es001-reva-dev.dts
++++ b/arch/arm64/boot/dts/freescale/imx93-11x11-misnet-es001-reva-dev.dts
+@@ -6,2 +6,21 @@
+ /* ES001 RevA development profile; start from the NXP EVK baseline. */
+ #include "imx93-11x11-evk.dts"
++
++&lpi2c3 {
++	/delete-node/ tcpc@50;
++	/delete-node/ tcpc@51;
++};
++
++&usbotg1 {
++	dr_mode = "host";
++	/delete-property/ usb-role-switch;
++	status = "okay";
++	/delete-node/ port;
++};
++
++&usbotg2 {
++	dr_mode = "host";
++	/delete-property/ usb-role-switch;
++	status = "okay";
++	/delete-node/ port;
++};

@@ -17,9 +17,10 @@ Kernel fragments 目前只有註解，沒有額外 Kernel 選項；DTB 由 `CONF
 三組 profile 共用同一份 Kernel source 與 `patch/linux/` 補丁；profile 差異由
 各自的 defconfig 選擇 DTB。dev 與 production 的獨立 DTS 由
 `patch/linux/0012-arm64-dts-imx93-add-misnet-es001-reva-dev-product.patch`
-保存，目前只 include `imx93-11x11-evk.dts`，沒有增刪硬體節點或改動屬性；
-後續各 profile 的硬體設定可分別加在其 DTS。兩者目前仍沿用 EVK 的
-`model` 與 `compatible`，上板前須依 ES001 RevA 硬體核對。
+建立，兩者均 include `imx93-11x11-evk.dts` 並沿用 EVK 的 `model` 與
+`compatible`。`0015` 將新版 dev 板的兩個 USB 控制器設為固定 host 模式，
+移除 USB role switch 及其連接圖，並刪除 LPI2C3 上兩個 PTN5110 節點
+及其 Type-C／USB PD 設定。兩個 USB 埠的 5 V VBUS 供電仍需依新版 dev 板確認。
 風扇 PWM 設定只位於 demo 使用的 PN5180 DTS，
 不在 dev／production 使用的 DTS 中。
 `src/linux/linux.mk` 的 `dl-kernel` 對共用 source 依檔名順序套用全部
@@ -281,7 +282,7 @@ PN5180 通訊測試。局部 DTB 編譯成功不代表 ES001 RevA 硬體相容�
 
 `misnet-dev` 使用 `imx93-11x11-misnet-es001-reva-dev.dtb`，
 `misnet-production` 使用 `imx93-11x11-misnet-es001-reva-product.dtb`。
-`0012` 補丁新增兩份獨立 DTS 與 Kbuild 項目；兩份 DTS 目前都直接 include
+`0012` 補丁新增兩份獨立 DTS 與 Kbuild 項目；當時兩份 DTS 都只 include
 NXP 的 `imx93-11x11-evk.dts`。現有 Kernel source 有 `.patchdone`，
 本次先以 `patch --dry-run` 確認，再單獨套用 `0012`，沒有重套舊補丁。
 

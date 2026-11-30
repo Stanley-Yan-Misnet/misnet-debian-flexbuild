@@ -1,0 +1,100 @@
+Subject: [PATCH] arm64: dts: imx93-misnet-dev: add SN65DSI86 DisplayPort
+
+Route the development board's DSI output to the SN65DSI86-Q1 on
+LPI2C1 and its external DisplayPort connector. The bridge uses the
+always-on 1.2 V and 1.8 V rails and PCAL6524 P1_4 for enable.
+
+Describe the fixed 27 MHz oscillator connected to REFCLK so the bridge
+can use AUX before the DSI video stream starts.
+
+---
+diff --git a/arch/arm64/boot/dts/freescale/imx93-11x11-misnet-es001-reva-dev.dts b/arch/arm64/boot/dts/freescale/imx93-11x11-misnet-es001-reva-dev.dts
+--- a/arch/arm64/boot/dts/freescale/imx93-11x11-misnet-es001-reva-dev.dts
++++ b/arch/arm64/boot/dts/freescale/imx93-11x11-misnet-es001-reva-dev.dts
+@@ -44,3 +44,86 @@
+ &usdhc3_pwrseq {
+ 	status = "disabled";
+ };
++
++/delete-node/ &adv7535;
++/delete-node/ &dsi_to_adv7535;
++
++/ {
++	dp_refclk: clock-dp-refclk {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <27000000>;
++	};
++
++	dp-connector {
++		compatible = "dp-connector";
++		type = "full-size";
++
++		port {
++			dp_in: endpoint {
++				remote-endpoint = <&sn65dsi86_out>;
++			};
++		};
++	};
++
++	reg_dp_1v2: regulator-dp-1v2 {
++		compatible = "regulator-fixed";
++		regulator-name = "DP_1V2";
++		regulator-min-microvolt = <1200000>;
++		regulator-max-microvolt = <1200000>;
++		regulator-always-on;
++	};
++
++	reg_dp_1v8: regulator-dp-1v8 {
++		compatible = "regulator-fixed";
++		regulator-name = "DP_1V8";
++		regulator-min-microvolt = <1800000>;
++		regulator-max-microvolt = <1800000>;
++		regulator-always-on;
++	};
++};
++
++&dsi {
++	ports {
++		port@1 {
++			dsi_to_sn65dsi86: endpoint {
++				remote-endpoint = <&sn65dsi86_in>;
++			};
++		};
++	};
++};
++
++&lpi2c1 {
++	bridge@2c {
++		compatible = "ti,sn65dsi86";
++		reg = <0x2c>;
++		clocks = <&dp_refclk>;
++		clock-names = "refclk";
++		enable-gpios = <&pcal6524 12 GPIO_ACTIVE_HIGH>;
++		vcca-supply = <&reg_dp_1v2>;
++		vcc-supply = <&reg_dp_1v2>;
++		vccio-supply = <&reg_dp_1v8>;
++		vpll-supply = <&reg_dp_1v8>;
++
++		ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			port@0 {
++				reg = <0>;
++
++				sn65dsi86_in: endpoint {
++					remote-endpoint = <&dsi_to_sn65dsi86>;
++				};
++			};
++
++			port@1 {
++				reg = <1>;
++
++				sn65dsi86_out: endpoint {
++					remote-endpoint = <&dp_in>;
++				};
++			};
++		};
++	};
++};

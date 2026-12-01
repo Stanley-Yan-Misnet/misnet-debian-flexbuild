@@ -1,0 +1,178 @@
+Subject: [PATCH] drm/bridge: ti-sn65dsi86: avoid i.MX93 DSI probe loop
+
+The NXP i.MX93 driver adds its DRM component during platform probe. If
+the downstream bridge is not registered yet, its bind defers and it
+unregisters the DSI host. The SN65DSI86 auxiliary bridge probe in turn
+removes its DRM bridge when it cannot find that host.
+
+Publish the external DisplayPort bridge before attaching the MIPI DSI
+peripheral on this host. Attach and release the peripheral with the DRM
+bridge chain so either probe order works. Treat failure to register the
+optional HPD interrupt as a warning so it cannot block display bring-up.
+
+---
+diff --git a/drivers/gpu/drm/bridge/ti-sn65dsi86.c b/drivers/gpu/drm/bridge/ti-sn65dsi86.c
+--- a/drivers/gpu/drm/bridge/ti-sn65dsi86.c
++++ b/drivers/gpu/drm/bridge/ti-sn65dsi86.c
+@@ -160,6 +160,7 @@
+  * @comms_enabled: If true then communication over the aux channel is enabled.
+  * @comms_mutex:   Protects AUX state and HPD interrupt programming.
+  * @hpd_irq:      Interrupt from the bridge IRQ output, if available.
++ * @dsi_attach_on_bind: Attach the DSI peripheral when added to the DRM chain.
+  * @hpd_irq_enabled: Whether the chip is configured to signal HPD events.
+  *
+  * @gchip:        If we expose our GPIOs, this is used.
+@@ -201,6 +202,7 @@
+ 	struct mutex			comms_mutex;
+ 	int				hpd_irq;
+ 	bool				hpd_irq_enabled;
++	bool				dsi_attach_on_bind;
+ 
+ #if defined(CONFIG_OF_GPIO)
+ 	struct gpio_chip		gchip;
+@@ -695,9 +697,10 @@
+ 	return container_of(bridge, struct ti_sn65dsi86, bridge);
+ }
+ 
+-static int ti_sn_attach_host(struct auxiliary_device *adev, struct ti_sn65dsi86 *pdata)
++static int ti_sn_attach_host(struct ti_sn65dsi86 *pdata)
+ {
+-	int val;
++	unsigned int val;
++	int ret;
+ 	struct mipi_dsi_host *host;
+ 	struct mipi_dsi_device *dsi;
+ 	struct device *dev = pdata->dev;
+@@ -710,7 +713,7 @@
+ 	if (!host)
+ 		return -EPROBE_DEFER;
+ 
+-	dsi = devm_mipi_dsi_device_register_full(&adev->dev, host, &info);
++	dsi = mipi_dsi_device_register_full(host, &info);
+ 	if (IS_ERR(dsi))
+ 		return PTR_ERR(dsi);
+ 
+@@ -720,15 +723,36 @@
+ 	dsi->mode_flags = MIPI_DSI_MODE_VIDEO;
+ 
+ 	/* check if continuous dsi clock is required or not */
+-	pm_runtime_get_sync(dev);
+-	regmap_read(pdata->regmap, SN_DPPLL_SRC_REG, &val);
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret < 0)
++		goto err_unregister_dsi;
++
++	ret = regmap_read(pdata->regmap, SN_DPPLL_SRC_REG, &val);
+ 	pm_runtime_put_autosuspend(dev);
++	if (ret)
++		goto err_unregister_dsi;
+ 	if (!(val & DPPLL_CLK_SRC_DSICLK))
+ 		dsi->mode_flags |= MIPI_DSI_CLOCK_NON_CONTINUOUS;
+ 
++	ret = mipi_dsi_attach(dsi);
++	if (ret)
++		goto err_unregister_dsi;
++
+ 	pdata->dsi = dsi;
++	return 0;
++
++err_unregister_dsi:
++	mipi_dsi_device_unregister(dsi);
++	return ret;
++}
++
++static void ti_sn_detach_host(void *data)
++{
++	struct ti_sn65dsi86 *pdata = data;
+ 
+-	return devm_mipi_dsi_attach(&adev->dev, dsi);
++	mipi_dsi_detach(pdata->dsi);
++	mipi_dsi_device_unregister(pdata->dsi);
++	pdata->dsi = NULL;
+ }
+ 
+ static int ti_sn_bridge_attach(struct drm_bridge *bridge,
+@@ -737,11 +761,17 @@
+ 	struct ti_sn65dsi86 *pdata = bridge_to_ti_sn65dsi86(bridge);
+ 	int ret;
+ 
++	if (pdata->dsi_attach_on_bind) {
++		ret = ti_sn_attach_host(pdata);
++		if (ret)
++			return dev_err_probe(pdata->dev, ret, "failed to attach DSI host\n");
++	}
++
+ 	pdata->aux.drm_dev = bridge->dev;
+ 	ret = drm_dp_aux_register(&pdata->aux);
+ 	if (ret < 0) {
+ 		drm_err(bridge->dev, "Failed to register DP AUX channel: %d\n", ret);
+-		return ret;
++		goto err_detach_dsi;
+ 	}
+ 
+ 	/*
+@@ -769,12 +799,19 @@
+ 
+ err_initted_aux:
+ 	drm_dp_aux_unregister(&pdata->aux);
++err_detach_dsi:
++	if (pdata->dsi_attach_on_bind)
++		ti_sn_detach_host(pdata);
+ 	return ret;
+ }
+ 
+ static void ti_sn_bridge_detach(struct drm_bridge *bridge)
+ {
+-	drm_dp_aux_unregister(&bridge_to_ti_sn65dsi86(bridge)->aux);
++	struct ti_sn65dsi86 *pdata = bridge_to_ti_sn65dsi86(bridge);
++
++	drm_dp_aux_unregister(&pdata->aux);
++	if (pdata->dsi_attach_on_bind)
++		ti_sn_detach_host(pdata);
+ }
+ 
+ static enum drm_mode_status
+@@ -1421,12 +1458,11 @@
+ 			ret = devm_request_threaded_irq(&adev->dev, irq, NULL,
+ 						       ti_sn_bridge_hpd_irq, IRQF_ONESHOT,
+ 						       "ti-sn65dsi86-hpd", pdata);
+-			if (ret) {
+-				of_node_put(pdata->host_node);
+-				return dev_err_probe(&adev->dev, ret,
+-						     "failed to request HPD interrupt\n");
+-			}
+-			pdata->hpd_irq = irq;
++			if (ret)
++				dev_warn(&adev->dev, "failed to request HPD interrupt: %d\n",
++					 ret);
++			else
++				pdata->hpd_irq = irq;
+ 		}
+ 
+ 		/*
+@@ -1447,9 +1483,24 @@
+ 		mutex_unlock(&pdata->comms_mutex);
+ 	}
+ 
++	/*
++	 * The NXP i.MX93 host unregisters itself if its component bind
++	 * defers while waiting for the bridge. Publish our bridge without
++	 * waiting for that host, then attach the DSI device in the bridge
++	 * attach callback, when the i.MX DRM component can see both.
++	 */
++	pdata->dsi_attach_on_bind =
++		pdata->bridge.type == DRM_MODE_CONNECTOR_DisplayPort &&
++		of_device_is_compatible(pdata->host_node, "fsl,imx93-mipi-dsi");
++
+ 	drm_bridge_add(&pdata->bridge);
+ 
+-	ret = ti_sn_attach_host(adev, pdata);
++	if (pdata->dsi_attach_on_bind)
++		return 0;
++
++	ret = ti_sn_attach_host(pdata);
++	if (!ret)
++		ret = devm_add_action_or_reset(&adev->dev, ti_sn_detach_host, pdata);
+ 	if (ret) {
+ 		dev_err_probe(&adev->dev, ret, "failed to attach dsi host\n");
+ 		goto err_remove_bridge;

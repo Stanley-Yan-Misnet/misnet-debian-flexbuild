@@ -1,0 +1,222 @@
+Subject: [PATCH] drm/bridge: ti-sn65dsi86: handle DisplayPort hotplug IRQ
+
+The external DisplayPort bridge exposes HPD detection to DRM, but never
+reports connector changes. Handle the SN65DSI86 insertion, removal and
+replug events when the bridge IRQ is described in the device tree.
+
+The MISNET ES001 RevA development board routes the active-high IRQ
+output to PCAL6524 P0_7 through a non-inverting level shifter.
+
+---
+diff --git a/arch/arm64/boot/dts/freescale/imx93-11x11-misnet-es001-reva-dev.dts b/arch/arm64/boot/dts/freescale/imx93-11x11-misnet-es001-reva-dev.dts
+--- a/arch/arm64/boot/dts/freescale/imx93-11x11-misnet-es001-reva-dev.dts
++++ b/arch/arm64/boot/dts/freescale/imx93-11x11-misnet-es001-reva-dev.dts
+@@ -99,6 +99,8 @@
+ 		reg = <0x2c>;
+ 		clocks = <&dp_refclk>;
+ 		clock-names = "refclk";
++		interrupt-parent = <&pcal6524>;
++		interrupts = <7 IRQ_TYPE_EDGE_RISING>;
+ 		enable-gpios = <&pcal6524 12 GPIO_ACTIVE_HIGH>;
+ 		vcca-supply = <&reg_dp_1v2>;
+ 		vcc-supply = <&reg_dp_1v2>;
+diff --git a/drivers/gpu/drm/bridge/ti-sn65dsi86.c b/drivers/gpu/drm/bridge/ti-sn65dsi86.c
+--- a/drivers/gpu/drm/bridge/ti-sn65dsi86.c
++++ b/drivers/gpu/drm/bridge/ti-sn65dsi86.c
+@@ -13,6 +13,7 @@
+ #include <linux/gpio/consumer.h>
+ #include <linux/gpio/driver.h>
+ #include <linux/i2c.h>
++#include <linux/interrupt.h>
+ #include <linux/iopoll.h>
+ #include <linux/module.h>
+ #include <linux/of_graph.h>
+@@ -106,10 +107,15 @@
+ #define SN_PWM_EN_INV_REG			0xA5
+ #define  SN_PWM_INV_MASK			BIT(0)
+ #define  SN_PWM_EN_MASK				BIT(1)
++#define SN_IRQ_EN_REG				0xE0
++#define  IRQ_OUTPUT_EN				BIT(0)
++#define SN_HPD_IRQ_EN_REG			0xE6
+ #define SN_AUX_CMD_STATUS_REG			0xF4
+ #define  AUX_IRQ_STATUS_AUX_RPLY_TOUT		BIT(3)
+ #define  AUX_IRQ_STATUS_AUX_SHORT		BIT(5)
+ #define  AUX_IRQ_STATUS_NAT_I2C_FAIL		BIT(6)
++#define SN_HPD_IRQ_STATUS_REG			0xF5
++#define  HPD_HOTPLUG_EVENTS			GENMASK(3, 1)
+ 
+ #define MIN_DSI_CLK_FREQ_MHZ	40
+ 
+@@ -152,7 +158,9 @@
+  * @ln_assign:    Value to program to the LN_ASSIGN register.
+  * @ln_polrs:     Value for the 4-bit LN_POLRS field of SN_ENH_FRAME_REG.
+  * @comms_enabled: If true then communication over the aux channel is enabled.
+- * @comms_mutex:   Protects modification of comms_enabled.
++ * @comms_mutex:   Protects AUX state and HPD interrupt programming.
++ * @hpd_irq:      Interrupt from the bridge IRQ output, if available.
++ * @hpd_irq_enabled: Whether the chip is configured to signal HPD events.
+  *
+  * @gchip:        If we expose our GPIOs, this is used.
+  * @gchip_output: A cache of whether we've set GPIOs to output.  This
+@@ -191,6 +199,8 @@
+ 	u8				ln_polrs;
+ 	bool				comms_enabled;
+ 	struct mutex			comms_mutex;
++	int				hpd_irq;
++	bool				hpd_irq_enabled;
+ 
+ #if defined(CONFIG_OF_GPIO)
+ 	struct gpio_chip		gchip;
+@@ -1188,7 +1198,8 @@
+ static enum drm_connector_status ti_sn_bridge_detect(struct drm_bridge *bridge)
+ {
+ 	struct ti_sn65dsi86 *pdata = bridge_to_ti_sn65dsi86(bridge);
+-	int val = 0;
++	unsigned int val;
++	int ret;
+ 
+ 	/*
+ 	 * Runtime reference is grabbed in ti_sn_bridge_hpd_enable()
+@@ -1197,7 +1208,9 @@
+ 	 * debounce time (~100-400 ms).
+ 	 */
+ 
+-	regmap_read(pdata->regmap, SN_HPD_DISABLE_REG, &val);
++	ret = regmap_read(pdata->regmap, SN_HPD_DISABLE_REG, &val);
++	if (ret)
++		return connector_status_unknown;
+ 
+ 	return val & HPD_DEBOUNCED_STATE ? connector_status_connected
+ 					 : connector_status_disconnected;
+@@ -1220,9 +1233,44 @@
+ 	debugfs_create_file("status", 0600, debugfs, pdata, &status_fops);
+ }
+ 
++static irqreturn_t ti_sn_bridge_hpd_irq(int irq, void *data)
++{
++	struct ti_sn65dsi86 *pdata = data;
++	enum drm_connector_status status;
++	unsigned int events;
++	int ret;
++
++	mutex_lock(&pdata->comms_mutex);
++	if (!pdata->hpd_irq_enabled)
++		goto unhandled;
++
++	ret = regmap_read(pdata->regmap, SN_HPD_IRQ_STATUS_REG, &events);
++	if (ret || !(events & HPD_HOTPLUG_EVENTS))
++		goto unhandled;
++
++	/* Acknowledge only the asserted hot-plug events (write one to clear). */
++	ret = regmap_write(pdata->regmap, SN_HPD_IRQ_STATUS_REG,
++			   events & HPD_HOTPLUG_EVENTS);
++	status = ti_sn_bridge_detect(&pdata->bridge);
++	mutex_unlock(&pdata->comms_mutex);
++
++	if (ret)
++		dev_err_ratelimited(pdata->dev, "failed to clear HPD interrupt: %d\n", ret);
++
++	if (status != connector_status_unknown)
++		drm_bridge_hpd_notify(&pdata->bridge, status);
++
++	return IRQ_HANDLED;
++
++unhandled:
++	mutex_unlock(&pdata->comms_mutex);
++	return IRQ_NONE;
++}
++
+ static void ti_sn_bridge_hpd_enable(struct drm_bridge *bridge)
+ {
+ 	struct ti_sn65dsi86 *pdata = bridge_to_ti_sn65dsi86(bridge);
++	int ret;
+ 
+ 	/*
+ 	 * Device needs to be powered on before reading the HPD state
+@@ -1230,13 +1278,34 @@
+ 	 * the high debounce time.
+ 	 */
+ 
+-	pm_runtime_get_sync(pdata->dev);
++	ret = pm_runtime_get_sync(pdata->dev);
++	if (ret < 0 || !pdata->hpd_irq)
++		return;
++
++	mutex_lock(&pdata->comms_mutex);
++	ret = regmap_write(pdata->regmap, SN_HPD_IRQ_STATUS_REG, HPD_HOTPLUG_EVENTS);
++	if (!ret)
++		ret = regmap_write(pdata->regmap, SN_HPD_IRQ_EN_REG, HPD_HOTPLUG_EVENTS);
++	if (!ret)
++		ret = regmap_write(pdata->regmap, SN_IRQ_EN_REG, IRQ_OUTPUT_EN);
++	pdata->hpd_irq_enabled = !ret;
++	mutex_unlock(&pdata->comms_mutex);
++
++	if (ret)
++		dev_err(pdata->dev, "failed to enable HPD interrupts: %d\n", ret);
+ }
+ 
+ static void ti_sn_bridge_hpd_disable(struct drm_bridge *bridge)
+ {
+ 	struct ti_sn65dsi86 *pdata = bridge_to_ti_sn65dsi86(bridge);
+ 
++	mutex_lock(&pdata->comms_mutex);
++	if (pdata->hpd_irq_enabled) {
++		pdata->hpd_irq_enabled = false;
++		regmap_write(pdata->regmap, SN_IRQ_EN_REG, 0);
++	}
++	mutex_unlock(&pdata->comms_mutex);
++
+ 	pm_runtime_put_autosuspend(pdata->dev);
+ }
+ 
+@@ -1326,6 +1395,7 @@
+ {
+ 	struct ti_sn65dsi86 *pdata = dev_get_drvdata(adev->dev.parent);
+ 	struct device_node *np = pdata->dev->of_node;
++	int irq = to_i2c_client(pdata->dev)->irq;
+ 	int ret;
+ 
+ 	pdata->next_bridge = devm_drm_of_get_bridge(&adev->dev, np, 1, 0);
+@@ -1347,6 +1417,18 @@
+ 	if (pdata->bridge.type == DRM_MODE_CONNECTOR_DisplayPort) {
+ 		pdata->bridge.ops = DRM_BRIDGE_OP_EDID | DRM_BRIDGE_OP_DETECT |
+ 				    DRM_BRIDGE_OP_HPD;
++		if (irq > 0) {
++			ret = devm_request_threaded_irq(&adev->dev, irq, NULL,
++						       ti_sn_bridge_hpd_irq, IRQF_ONESHOT,
++						       "ti-sn65dsi86-hpd", pdata);
++			if (ret) {
++				of_node_put(pdata->host_node);
++				return dev_err_probe(&adev->dev, ret,
++						     "failed to request HPD interrupt\n");
++			}
++			pdata->hpd_irq = irq;
++		}
++
+ 		/*
+ 		 * If comms were already enabled they would have been enabled
+ 		 * with the wrong value of HPD_DISABLE. Update it now. Comms
+@@ -1376,7 +1458,12 @@
+ 	return 0;
+ 
+ err_remove_bridge:
++	if (pdata->hpd_irq) {
++		devm_free_irq(&adev->dev, pdata->hpd_irq, pdata);
++		pdata->hpd_irq = 0;
++	}
+ 	drm_bridge_remove(&pdata->bridge);
++	of_node_put(pdata->host_node);
+ 	return ret;
+ }
+ 
+@@ -1387,6 +1474,10 @@
+ 	if (!pdata)
+ 		return;
+ 
++	if (pdata->hpd_irq) {
++		devm_free_irq(&adev->dev, pdata->hpd_irq, pdata);
++		pdata->hpd_irq = 0;
++	}
+ 	drm_bridge_remove(&pdata->bridge);
+ 
+ 	of_node_put(pdata->host_node);
